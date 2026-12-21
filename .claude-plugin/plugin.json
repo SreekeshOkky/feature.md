@@ -1,0 +1,11 @@
+{
+  "name": "feature-md",
+  "displayName": "feature.md",
+  "version": "0.1.0",
+  "description": "Keeps one Markdown file per feature: goal, acceptance criteria, decisions and a change log taken from git. A fresh agent checks the work against it.",
+  "author": { "name": "Sreekesh OS", "url": "https://github.com/SreekeshOkky" },
+  "homepage": "https://github.com/SreekeshOkky/feature.md#readme",
+  "repository": "https://github.com/SreekeshOkky/feature.md",
+  "license": "MIT",
+  "keywords": ["feature.md", "sdlc", "spec", "acceptance-criteria", "workflow", "verification"]
+}

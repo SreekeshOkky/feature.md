@@ -1,0 +1,13 @@
+{
+  "name": "feature-md",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Claude Code plugin: one Markdown file per feature, checked by a fresh agent. No dependencies.",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "example": "node scripts/make-example.mjs"
+  }
+}

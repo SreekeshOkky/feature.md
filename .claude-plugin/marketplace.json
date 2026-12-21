@@ -1,0 +1,12 @@
+{
+  "name": "feature-md",
+  "description": "One Markdown file per feature, checked by a fresh agent.",
+  "owner": { "name": "Sreekesh OS", "url": "https://github.com/SreekeshOkky" },
+  "plugins": [
+    {
+      "name": "feature-md",
+      "source": "./",
+      "description": "Keeps a feature.md with criteria, decisions and a git-derived log, and verifies the work against it."
+    }
+  ]
+}

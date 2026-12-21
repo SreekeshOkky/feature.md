@@ -1,0 +1,11 @@
+{
+  "description": "Loads the current feature.md at session start and logs changed files from git when Claude stops. Silent in repos without docs/features.",
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/hook.mjs"], "timeout": 20 }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/hook.mjs"], "timeout": 30 }] }
+    ]
+  }
+}
