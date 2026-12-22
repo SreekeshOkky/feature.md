@@ -5,13 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { criteria, field, section, setSection, upsertEntry } from '../scripts/lib.mjs';
+import { criteria, field, reason, section, setSection, upsertEntry } from '../scripts/lib.mjs';
 
 const at = (p) => fileURLToPath(new URL(`../${p}`, import.meta.url));
 const FILE = 'docs/features/demo.md';
 
-function repo({ branch = 'demo', commit = true } = {}) {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'feature-md-')));
+function repo({ branch = 'demo', commit = true, name = '' } = {}) {
+  const dir = path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'feature-md-'))), name);
+  fs.mkdirSync(dir, { recursive: true });
   const g = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...a], { cwd: dir, encoding: 'utf8' });
   g('init', '-q', '-b', branch);
   const r = {
@@ -250,7 +251,8 @@ test('verify refuses criteria it cannot read, and joins wrapped lines and detail
   const r = started();
   const good = '- [ ] AC1: limit is 5\n';
   const set = (s) => r.put(FILE, setSection(r.get(FILE), 'Acceptance criteria', s));
-  for (const bad of ['- [ ] **AC2**: x', '* [ ] AC2: x', '- [ ] AC2 : x', '- AC2: x', '- [] AC2: x', '1. AC2: x', 'AC2: x', '**AC2**: x', '- six is refused', '  * [ ] AC2: x', '\n### AC2: x', '\nAC2 refuses six']) {
+  for (const bad of ['- [ ] **AC2**: x', '* [ ] AC2: x', '- [ ] AC2 : x', '- AC2: x', '- [] AC2: x', '1. AC2: x', 'AC2: x', '**AC2**: x', '- six is refused', '  * [ ] AC2: x', '\n### AC2: x', '\nAC2 refuses six',
+    ...['[ ] AC2: x', '`AC2`: x', '| AC2 | x |', 'AC-2: x', '> - [ ] AC2: x', '• AC2: x', 'ac2: x', '[ ] x'].flatMap((l) => [l, `\n${l}`])]) {
     set(good + bad);
     const p = r.cli(['verify', 's1']);
     assert.notEqual(p.status, 0, bad);
@@ -258,7 +260,15 @@ test('verify refuses criteria it cannot read, and joins wrapped lines and detail
   }
   set(`_A hint._\n\n${good}  and six\n  is refused\n  - even twice\n\n  and later\n- [ ] AC2: other\n\nA closing remark.`);
   assert.deepEqual(criteria(r.get(FILE)).map((c) => c.text), ['limit is 5 and six is refused - even twice and later', 'other']);
-  assert.equal(r.cli(['verify', 's1']).status, 0);
+  assert.match(r.cli(['verify', 's1']).stdout, /not checked[^\n]*\n  _A hint\._\n  A closing remark\.\nFor the verifier/);
+});
+
+test('the hint in a new file is not reported', () => {
+  const r = started();
+  r.put(FILE, r.get(FILE).replace('- [ ] AC1', '_One line each, written so that someone who has not seen the code can test it:_\n_`- [ ] AC1: ...`_\n\n- [ ] AC1'));
+  const p = r.cli(['verify', 's1']);
+  assert.equal(p.status, 0, p.stderr);
+  assert.doesNotMatch(p.stdout, /not checked/);
 });
 
 test('adding a criterion that cannot be read withdraws a pass', () => {
@@ -278,7 +288,6 @@ test('a pass survives the turn it was built in and files the check left, but not
   assert.match(r.hook('Stop'), /fill in/);
   assert.equal(field(r.get(FILE), 'status'), 'verified');
   r.g('add', '-A'); r.g('commit', '-qm', 'work');
-  fs.rmSync(path.join(r.dir, 'coverage'), { recursive: true });
   r.hook('Stop');
   assert.equal(field(r.get(FILE), 'status'), 'verified');
 
@@ -316,7 +325,7 @@ test('switching features and back keeps every change in the right log', () => {
   const r = started();
   r.put('first.js', '1\n'); r.hook('Stop');
   r.put('pending.js', '1\n');
-  assert.match(r.cli(['start', 's1', 'other']).stdout, /before the switch are logged in docs\/features\/demo\.md/);
+  assert.match(r.cli(['start', 's1', 'other']).stdout, /earlier are now logged in docs\/features\/demo\.md/);
   r.put('elsewhere.js', '1\n'); r.hook('Stop');
   r.cli(['start', 's1', 'demo']);
   r.put('second.js', '1\n'); r.hook('Stop');
@@ -351,6 +360,95 @@ test('when git cannot take a snapshot the user is told, and the record still loa
   assert.match(p.stderr, /could not finish "start"[\s\S]*vendor/);
   assert.doesNotMatch(p.stderr, /at .*\.mjs/);
   assert.ok(!fs.existsSync(path.join(r.dir, 'docs/features/fresh.md')));
+});
+
+test('deleting a file that was added during the check withdraws the pass', () => {
+  const r = started();
+  const id = runId(r);
+  r.put('fix.js', 'needed\n');
+  assert.equal(r.cli(['record', id], verdict()).status, 0);
+  r.hook('Stop');
+  assert.equal(field(r.get(FILE), 'status'), 'verified');
+  fs.rmSync(path.join(r.dir, 'fix.js'));
+  r.hook('Stop');
+  assert.equal(field(r.get(FILE), 'status'), 'building');
+});
+
+test('a reformatted result still counts as this pass', () => {
+  const r = started();
+  r.cli(['record', runId(r)], verdict());
+  r.put(FILE, r.get(FILE).replace(/^- AC/gm, '* AC'));
+  r.hook('SessionStart', 's2');
+  assert.equal(field(r.get(FILE), 'status'), 'verified');
+  r.put('a.js', 'changed\n');
+  r.hook('SessionStart', 's3');
+  assert.equal(field(r.get(FILE), 'status'), 'building');
+});
+
+test('a pass survives git cleaning up the commit it was checked on', () => {
+  const r = started();
+  r.g('add', '-A'); r.g('commit', '-qm', 'work');
+  r.cli(['record', runId(r)], verdict());
+  r.g('commit', '-q', '--amend', '-am', 'reworded');
+  r.g('reflog', 'expire', '--expire=now', '--all'); r.g('gc', '-q', '--prune=now');
+  r.hook('SessionStart', 's2');
+  assert.equal(field(r.get(FILE), 'status'), 'verified');
+});
+
+test('works in a folder with a colon in its name', { skip: process.platform === 'win32' }, () => {
+  const r = started({ name: 'a:b "c' });
+  r.g('add', '-A'); r.g('commit', '-qm', 'work');
+  r.put('a.js', 'two\n');
+  r.cli(['record', runId(r)], verdict());
+  r.hook('Stop');
+  assert.equal(field(r.get(FILE), 'status'), 'verified');
+  assert.match(section(r.get(FILE), 'Log'), /a\.js/);
+});
+
+test('changes for a feature missing from this branch are logged when the session returns to it', () => {
+  const r = started();
+  const text = r.get(FILE);
+  r.put('kept.js', '1\n');
+  fs.rmSync(path.join(r.dir, FILE));
+  assert.match(r.cli(['start', 's1', 'other']).stdout, /demo\.md is not on this branch/);
+  r.put('elsewhere.js', '1\n'); r.hook('Stop');
+  r.put(FILE, text);
+  assert.match(r.cli(['start', 's1', 'demo']).stdout, /now logged in docs\/features\/demo\.md/);
+  const log = section(r.get(FILE), 'Log');
+  assert.match(log, /kept\.js/);
+  assert.doesNotMatch(log, /elsewhere/);
+});
+
+test('a repo git cannot read is reported, but only where feature files are used', () => {
+  const r = started();
+  const other = repo();
+  other.put('docs/features/folder.md/x', '');
+  fs.symlinkSync('nowhere', path.join(other.dir, 'docs/features/broken.md'));
+  assert.equal(other.hook('SessionStart'), '');
+  for (const x of [r, other]) fs.appendFileSync(path.join(x.dir, '.git/config'), '[broken\n');
+  assert.equal(other.hook('SessionStart') + other.hook('Stop'), '');
+  const p = spawnSync('node', [at('hooks/hook.mjs')], { cwd: r.dir, encoding: 'utf8', input: JSON.stringify({ hook_event_name: 'Stop', session_id: 's1', cwd: r.dir }) });
+  assert.match(JSON.parse(p.stdout).systemMessage, /not logged[\s\S]*config/);
+  assert.match(r.cli(['verify', 's1']).stderr, /cannot read this repository[\s\S]*config/);
+});
+
+test('an error is not buried under warnings', () => {
+  const stderr = `${'warning: LF will be replaced by CRLF\n'.repeat(50)}error: the cause\nfatal: adding files failed\n`;
+  assert.equal(reason({ stderr, message: 'x' }), 'error: the cause\nfatal: adding files failed');
+  assert.equal(reason({ stderr: '', message: 'x' }), 'x');
+});
+
+test('a verdict that could not be saved is not left half recorded', { skip: process.platform === 'win32' }, () => {
+  const r = started();
+  const id = runId(r);
+  r.put('.git/feature-md/checked', 'in the way');
+  assert.equal(r.cli(['record', id], verdict()).status, 1);
+  assert.equal(field(r.get(FILE), 'status'), 'building');
+  assert.notEqual(r.cli(['result', id]).status, 0);
+  fs.rmSync(path.join(r.dir, '.git/feature-md/checked'));
+  assert.equal(r.cli(['record', id], verdict()).status, 0);
+  assert.match(r.cli(['result', id]).stdout, /verified/);
+  assert.match(r.cli(['record', id], verdict()).stderr, /already has a verdict/);
 });
 
 test('the example is green, has a changed spec, and really is broken', async () => {

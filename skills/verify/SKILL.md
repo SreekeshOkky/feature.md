@@ -15,7 +15,7 @@ You may have built this feature, so you do not grade it. You start the check and
    ```
    node "${CLAUDE_PLUGIN_ROOT}/scripts/feature.mjs" verify "${CLAUDE_SESSION_ID}" <name>
    ```
-   If it reports a problem, tell the user and stop.
+   If it reports a problem, tell the user and stop. If it lists lines that are not checked, include them in your report, not in the agent's prompt.
 2. Launch one `feature-md:verifier` agent in the foreground. Its prompt is the text after `prompt: `, exactly. Add nothing: no summary, no hints, no opinion on what works.
 3. When it returns, run this with the run ID from step 1:
    ```

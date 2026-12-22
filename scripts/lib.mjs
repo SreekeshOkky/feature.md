@@ -13,18 +13,29 @@ export const short = (session) => sha(session).slice(0, 8);
 
 export function git(cwd, args, env = {}) {
   return execFileSync('git', args, {
-    cwd, encoding: 'utf8', env: { ...process.env, ...env },
+    cwd, encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', ...env }, // C: messages are matched below
     stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 256 * 1024 * 1024,
   });
 }
-/** Why something failed, in git's own words when git was the cause. */
-export const reason = (e) => (String(e.stderr ?? '').trim() || e.message).slice(0, 500);
+/** Why something failed, in git's own words when git was the cause. Warnings come first and
+ *  can be long, so they are left out and the end is kept. */
+export function reason(e) {
+  const lines = String(e.stderr ?? '').trim().split(/\r?\n/);
+  const errors = lines.filter((l) => !/^(warning|hint):/.test(l));
+  return ((errors.length ? errors : lines).join('\n') || e.message).slice(-500);
+}
 const tryGit = (cwd, args) => { try { return git(cwd, args).trim(); } catch { return ''; } };
 
-/** Repo root and this worktree's private state folder (inside .git, so never committed). */
+/** Repo root and this worktree's private state folder (inside .git, so never committed).
+ *  Null outside a repo. Throws when git is missing or cannot read the repo. */
 export function openRepo(cwd) {
-  const root = tryGit(cwd, ['rev-parse', '--show-toplevel']);
-  if (!root) return null;
+  let root;
+  try {
+    root = git(cwd, ['rev-parse', '--show-toplevel']).trim();
+  } catch (e) {
+    if (/not a git repository \(or any/.test(e.stderr)) return null;
+    throw e;
+  }
   const gitDir = git(root, ['rev-parse', '--absolute-git-dir']).trim();
   return { root, state: path.join(gitDir, 'feature-md') };
 }
@@ -33,11 +44,11 @@ export const headOf = (root) => tryGit(root, ['rev-parse', '-q', '--verify', 'HE
 
 // --- git snapshots -------------------------------------------------------
 
-function objectEnv(repo, dir, alsoRead = []) {
+function objectEnv(repo, dir) {
   const main = path.resolve(repo.root, git(repo.root, ['rev-parse', '--git-path', 'objects']).trim());
   const objects = path.join(dir, 'objects');
   fs.mkdirSync(objects, { recursive: true });
-  return { GIT_OBJECT_DIRECTORY: objects, GIT_ALTERNATE_OBJECT_DIRECTORIES: [main, ...alsoRead].join(path.delimiter) };
+  return { GIT_OBJECT_DIRECTORY: objects, GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(main) }; // quoted, as the path may hold a ":"
 }
 
 /** Tree hash of the working tree as it is now. Uses a scratch index and object
@@ -62,12 +73,17 @@ export function snapshot(repo, dir) {
   }
 }
 
-/** Files that differ between two snapshots, leaving out the feature files.
- *  `alsoRead` lists other object stores the snapshots may live in. */
-export function changed(repo, dir, from, to, alsoRead = []) {
+/** Hash of the code in a snapshot, leaving out the feature files. */
+export function fingerprint(repo, dir, tree) {
+  const entries = git(repo.root, ['ls-tree', '-r', '-z', tree], objectEnv(repo, dir)).split('\0');
+  return sha(entries.filter((e) => !e.slice(e.indexOf('\t') + 1).startsWith(`${FEATURES}/`)).join('\0'));
+}
+
+/** Files that differ between two snapshots, leaving out the feature files. */
+export function changed(repo, dir, from, to) {
   if (from === to) return [];
   const args = ['diff', '--no-renames', '--no-ext-diff', '-z', from, to, '--', '.', `:(exclude)${FEATURES}`];
-  const env = objectEnv(repo, dir, alsoRead);
+  const env = objectEnv(repo, dir);
   const run = (flag) => git(repo.root, [args[0], flag, ...args.slice(1)], env).split('\0').filter(Boolean);
   const status = run('--name-status');
   const kinds = new Map();
@@ -93,15 +109,33 @@ export const loadSession = (repo, session) => readJson(path.join(sessionDir(repo
 export const saveSession = (repo, session, s) =>
   write(path.join(sessionDir(repo, session), 'state.json'), JSON.stringify(s, null, 2));
 
-/** Point the session at a feature. When it moves from another one, that one's pending
- *  changes are logged first, and what was logged is returned. */
+/** Point the session at a feature. When it moves from another one, that one's pending changes
+ *  are logged first. If its file is not here, as on another branch, they are parked and logged
+ *  when the session comes back to it. Returns what Claude needs to know about that, or ''. */
 export function bind(repo, session, slug) {
   const old = loadSession(repo, session);
-  if (old?.slug === slug) return null;
-  const tree = snapshot(repo, sessionDir(repo, session));
-  const pending = old && journal(repo, session, old, tree);
-  saveSession(repo, session, { slug, entry: newEntryId(repo, session, slug), base: tree, last: tree, asked: [] });
-  return pending;
+  if (old?.slug === slug) return '';
+  const dir = sessionDir(repo, session);
+  const tree = snapshot(repo, dir);
+  const notes = [];
+  const logged = (done) => {
+    if (done.fresh.length) notes.push(`Changes made earlier are now logged in ${FEATURES}/${done.slug}.md. Fill in "Why" and "Decisions" there, in the entry for session ${done.entry}.`);
+  };
+  const { parked = {}, ...leaving } = old ?? {};
+  if (old) {
+    const done = journal(repo, session, leaving, tree);
+    if (done) logged(done);
+    else if (changed(repo, dir, leaving.last, tree).length) {
+      parked[old.slug] = { ...leaving, left: tree };
+      notes.push(`${FEATURES}/${old.slug}.md is not on this branch, so the latest changes made for it are not logged yet. They will be when this session reopens it there. Tell the user.`);
+    }
+  }
+  if (parked[slug]) {
+    logged(journal(repo, session, parked[slug], parked[slug].left));
+    delete parked[slug];
+  }
+  saveSession(repo, session, { slug, entry: newEntryId(repo, session, slug), base: tree, last: tree, asked: [], parked });
+  return notes.join('\n');
 }
 
 /** The session's ID, numbered if this feature already has an entry for it. A new baseline
@@ -134,32 +168,21 @@ export function journal(repo, session, s, tree) {
 
 // --- what was verified ---------------------------------------------------
 
-const checkedDir = (repo, slug) => path.join(repo.state, 'checked', slug);
+const checkedFile = (repo, slug) => path.join(repo.state, 'checked', `${slug}.json`);
 const isChecked = (text) => !['', 'building'].includes(field(text, 'status'));
-const verdictHash = (text) => sha(section(text, 'Verification'));
 
-/** Keep the snapshot a verdict was given on. `made` are files the check itself left behind. */
-export function saveChecked(repo, slug, runDir, tree, made, text) {
-  const dir = checkedDir(repo, slug);
-  fs.rmSync(dir, { recursive: true, force: true });
-  fs.cpSync(path.join(runDir, 'objects'), path.join(dir, 'objects'), { recursive: true });
-  write(path.join(dir, 'state.json'), JSON.stringify({ tree, made, verdict: verdictHash(text) }));
-}
+/** Remember which code a verdict was given on. The feature file names the run in `check`. */
+export const saveChecked = (repo, slug, run, code) => write(checkedFile(repo, slug), JSON.stringify({ run, code }));
 
 /** Whether the code or criteria differ from what was checked. A verdict that was not recorded
- *  in this worktree has no snapshot here, so then `moved` (did this session change code) decides. */
+ *  in this worktree is unknown here, so then `moved` (did this session change code) decides. */
 function isOutdated(repo, dir, slug, text, tree, moved) {
   if (!isChecked(text)) return false;
   const hash = field(text, 'criteria_hash');
   if (hash && hash !== criteriaHash(text)) return true;
-  const checked = readJson(path.join(checkedDir(repo, slug), 'state.json'));
-  if (checked?.verdict !== verdictHash(text)) return moved;
-  try {
-    return changed(repo, dir, checked.tree, tree, [path.join(checkedDir(repo, slug), 'objects')])
-      .some((f) => !(f.kind === 'D' && checked.made.includes(f.file))); // tidying up after the check is fine
-  } catch {
-    return true; // the snapshot can no longer be read, so the verdict cannot be vouched for
-  }
+  const checked = readJson(checkedFile(repo, slug));
+  if (!checked || checked.run !== field(text, 'check')) return moved;
+  return checked.code !== fingerprint(repo, dir, tree);
 }
 
 /** Withdraw a check that edits made outside a session have outdated. True if it did. */
@@ -231,19 +254,22 @@ export function setSection(text, title, body) {
 
 const CRITERION = /^- \[([ xX])\] (AC\d+): (.+)$/;
 const LIST_ITEM = /^([-*+]|\d+[.)])\s/;
-const LOOSE_ID = /^[#*_\s]*AC\d+/; // an ID that is not in a "- [ ] AC1:" line
-const LOOSE_ID_LABEL = /^[*_]*AC\d+[*_\s]*[:.)]/;
+const MARKUP = /^[\s*_`>|#•·+–—-]+/;
+const CHECKBOX_OR_ID = /\[[ xX]?\]|\bAC[-_ ]?\d+/i;
+const STARTS_CRITERION = /^(\[[ xX]?\]|AC[-_ ]?\d+[*_`\s]*[:.)|])/i;
+const HINT = ['_One line each, written so that someone who has not seen the code can test it:_', '_`- [ ] AC1: ...`_'];
 
-/** Criteria, with wrapped lines and nested details joined, and the lines that look like
- *  criteria but cannot be read. Those must be reported: skipping one leaves it unchecked. */
+/** Criteria, with wrapped lines and nested details joined; lines that look like criteria but
+ *  cannot be read, which must be refused; and other prose, which is not checked. */
 function parseCriteria(text) {
   const list = [];
   const unreadable = [];
+  const notes = [];
   let current = null;
   let afterBlank = false;
   for (const raw of section(text, 'Acceptance criteria').split(/\r?\n/)) {
     const l = raw.trim();
-    if (!l) { afterBlank = true; continue; }
+    if (!l || HINT.includes(l)) { afterBlank = true; continue; }
     const indented = /^\s/.test(raw);
     const m = l.match(CRITERION);
     if (/^#/.test(l) || (afterBlank && !indented)) current = null;
@@ -254,15 +280,17 @@ function parseCriteria(text) {
     } else if (LIST_ITEM.test(l) && (!indented || !current || /^\S+\s+(\[.?\]|[*_]*AC\d)/.test(l))) {
       unreadable.push(l);
       current = null;
-    } else if ((current ? LOOSE_ID_LABEL : LOOSE_ID).test(l)) {
+    } else if (current ? STARTS_CRITERION.test(l.replace(MARKUP, '')) : CHECKBOX_OR_ID.test(l)) {
       unreadable.push(l);
       current = null;
     } else if (current) current.text += ` ${l}`;
+    else if (!/^#/.test(l)) notes.push(l);
   }
-  return { list, unreadable };
+  return { list, unreadable, notes };
 }
 export const criteria = (text) => parseCriteria(text).list;
 export const unreadableCriteria = (text) => parseCriteria(text).unreadable;
+export const uncheckedNotes = (text) => parseCriteria(text).notes;
 export const criteriaHash = (text) => {
   const { list, unreadable } = parseCriteria(text);
   return sha(JSON.stringify([...list.map((c) => [c.id, c.text]), ...unreadable]));
@@ -298,13 +326,22 @@ export function specHash(repo, spec) {
 
 export function listFeatures(repo) {
   const dir = path.join(repo.root, FEATURES);
-  if (!fs.existsSync(dir)) return [];
-  return fs.readdirSync(dir).filter((f) => f.endsWith('.md') && validSlug(f.slice(0, -3))).sort().flatMap((f) => {
+  const is = (p, type) => fs.statSync(p, { throwIfNoEntry: false })?.[type]();
+  if (!is(dir, 'isDirectory')) return [];
+  return fs.readdirSync(dir).filter((f) => f.endsWith('.md') && validSlug(f.slice(0, -3)) && is(path.join(dir, f), 'isFile')).sort().flatMap((f) => {
     const text = fs.readFileSync(path.join(dir, f), 'utf8');
     const slug = f.slice(0, -3);
     return field(text, 'feature') === slug
       ? [{ slug, status: field(text, 'status'), branch: field(text, 'branch') }] : [];
   });
+}
+
+/** Whether a folder is in a project with feature files, for when git cannot say. */
+export function usesFeatures(cwd) {
+  for (let dir = path.resolve(cwd); ; dir = path.dirname(dir)) {
+    try { if (listFeatures({ root: dir }).length) return true; } catch { return true; }
+    if (dir === path.dirname(dir)) return false;
+  }
 }
 
 export function template(repo, slug, spec) {
@@ -318,6 +355,7 @@ base: ${headOf(repo.root)}
 spec: ${spec}
 spec_hash: ${specHash(repo, spec)}
 criteria_hash:
+check:
 ---
 
 # ${slug.replace(/-/g, ' ').replace(/^./, (c) => c.toUpperCase())}
@@ -332,8 +370,7 @@ _What triggers it, what the user does, what the system does. A short Mermaid dia
 
 ## Acceptance criteria
 
-_One line each, written so that someone who has not seen the code can test it:_
-_\`- [ ] AC1: ...\`_
+${HINT.join('\n')}
 
 ## Decisions
 

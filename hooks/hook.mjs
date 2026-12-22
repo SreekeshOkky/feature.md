@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import {
   bind, branchOf, contextFor, featurePath, FEATURES, journal, listFeatures, loadSession, openRepo, prune, reason,
-  recheck, saveSession, sessionDir, snapshot,
+  recheck, saveSession, sessionDir, snapshot, usesFeatures,
 } from '../scripts/lib.mjs';
 
 // `warning` is shown to the user; `text` goes to Claude.
@@ -30,8 +30,9 @@ function onStart(repo, session) {
   let note = '';
   let warning;
   try {
-    bind(repo, session, slug);
-    if (recheck(repo, session, slug)) note = 'The last check of this feature was withdrawn, because the code or criteria have changed since. Tell the user.\n';
+    note = bind(repo, session, slug);
+    if (note) note += '\n';
+    if (recheck(repo, session, slug)) note += 'The last check of this feature was withdrawn, because the code or criteria have changed since. Tell the user.\n';
   } catch (e) { // still load the record, but do not let the log stop quietly
     warning = `changes to "${slug}" may not be logged in this session. ${reason(e)}\nFix that, then run /feature-md:start ${slug}.`;
   }
@@ -50,9 +51,10 @@ function onStop(repo, session, alreadyContinuing) {
   }
 }
 
+let input = {};
 let event;
 try {
-  const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+  input = JSON.parse(fs.readFileSync(0, 'utf8'));
   event = input.hook_event_name;
   const repo = openRepo(input.cwd);
   if (repo && input.session_id) {
@@ -60,6 +62,6 @@ try {
     if (event === 'Stop') onStop(repo, input.session_id, input.stop_hook_active);
   }
 } catch (e) {
-  // A broken journal must never break the session, but the user has to know about it.
-  say(event, '', `${event === 'Stop' ? 'this turn\'s changes were not logged' : 'the feature record could not be loaded'}. ${reason(e)}`);
+  // A broken journal must never break the session, but someone who uses it has to know.
+  if (input.cwd && usesFeatures(input.cwd)) say(event, '', `${event === 'Stop' ? 'this turn\'s changes were not logged' : 'the feature record could not be loaded'}. ${reason(e)}`);
 }
