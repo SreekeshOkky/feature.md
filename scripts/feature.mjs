@@ -5,12 +5,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  bind, changed, criteria, criteriaHash, featurePath, field, FEATURES, listFeatures, loadSession, localSpec,
-  openRepo, readJson, section, setField, setSection, snapshot, specHash, template, tick, validSlug, write,
+  bind, changed, criteria, criteriaHash, featurePath, field, FEATURES, fingerprint, listFeatures, loadSession, localSpec,
+  openRepo, readJson, reason, recheck, saveChecked, section, setField, setSection, snapshot, specHash, template, tick,
+  uncheckedNotes, unreadableCriteria, validSlug, write,
 } from './lib.mjs';
 
 const die = (msg) => { console.error(msg); process.exit(1); };
-const repo = openRepo(process.cwd()) ?? die('Not a git repository. feature.md needs git to record what changed.');
+const open = () => { try { return openRepo(process.cwd()); } catch (e) { return die(`git cannot read this repository: ${reason(e)}`); } };
+const repo = open() ?? die('Not a git repository. feature.md needs git to record what changed.');
 const self = fileURLToPath(import.meta.url);
 const [command, ...args] = process.argv.slice(2);
 const read = (slug) => fs.readFileSync(featurePath(repo, slug), 'utf8');
@@ -33,10 +35,18 @@ function start([session, slug, ...rest]) {
   const file = featurePath(repo, slug);
   const isNew = !fs.existsSync(file);
   const spec = rest.join(' ').replace(/[\r\n]+/g, ' ').trim();
+  if (!isNew && field(read(slug), 'feature') !== slug) die(`${FEATURES}/${slug}.md exists but is not a feature.md file. Pick another name.`);
   if (isNew) write(file, template(repo, slug, spec));
-  else if (field(read(slug), 'feature') !== slug) die(`${FEATURES}/${slug}.md exists but is not a feature.md file. Pick another name.`);
-  bind(repo, session, slug);
+  let note;
+  try {
+    note = bind(repo, session, slug);
+  } catch (e) {
+    if (isNew) fs.rmSync(file);
+    throw e;
+  }
   console.log(`${isNew ? 'Created' : 'Opened'} ${FEATURES}/${slug}.md. This session now logs to it.`);
+  if (recheck(repo, session, slug)) console.log('Its last check was withdrawn, because the code or criteria have changed since.');
+  if (note) console.log(note);
 }
 
 function verify([session, slug]) {
@@ -45,13 +55,17 @@ function verify([session, slug]) {
   if (!validSlug(slug) || !fs.existsSync(featurePath(repo, slug))) die(`There is no ${FEATURES}/${slug}.md.`);
   const text = read(slug);
   const list = criteria(text);
+  const bad = unreadableCriteria(text);
+  if (bad.length) die(`These lines under Acceptance criteria cannot be read, so they would not be checked:\n${bad.map((l) => `  ${l}`).join('\n')}\nWrite each criterion as "- [ ] AC1: ...", and indent any details below it.`);
   if (!list.length) die('There are no acceptance criteria. Add lines like "- [ ] AC1: ..." first.');
   if (new Set(list.map((c) => c.id)).size !== list.length) die('Two criteria share an ID. Give each its own number.');
   const id = randomBytes(6).toString('hex');
   const dir = path.join(repo.state, 'runs', id);
   const tree = snapshot(repo, dir);
   write(path.join(dir, 'state.json'), JSON.stringify({ slug, tree, criteria: criteriaHash(text) }));
-  console.log(`run: ${id}\nFor the verifier agent only, do not run it yourself.\nprompt: Run \`node "${self}" brief ${id}\` in ${repo.root} and do what it says.`);
+  const notes = uncheckedNotes(text);
+  const unchecked = notes.length ? `not checked, because these lines are not criteria:\n${notes.map((l) => `  ${l}`).join('\n')}\n` : '';
+  console.log(`run: ${id}\n${unchecked}For the verifier agent only, do not run it yourself.\nprompt: Run \`node "${self}" brief ${id}\` in ${repo.root} and do what it says.`);
 }
 
 // Goal, criteria and spec only. The log and decisions are the builder's own account, so they stay out.
@@ -110,11 +124,12 @@ const line = (s) => String(s ?? '').replace(/\s+/g, ' ').replace(/<!--|-->/g, ''
 
 function record([id]) {
   const { dir, run } = loadRun(id);
-  if (run.result) die('This run already has a verdict.');
+  if (run.used) die('This run already has a verdict.');
   const input = parse(fs.readFileSync(0, 'utf8'));
   let text = read(run.slug);
   if (criteriaHash(text) !== run.criteria) die('The criteria changed during the check. Start a new verification.');
-  const edited = changed(repo, dir, run.tree, snapshot(repo, dir));
+  const tree = snapshot(repo, dir);
+  const edited = changed(repo, dir, run.tree, tree);
   const touched = edited.filter((f) => f.kind !== 'A').map((f) => f.file);
   if (touched.length) die(`These files changed during the check: ${touched.join(', ')}. Start a new verification.`);
 
@@ -151,16 +166,24 @@ function record([id]) {
   text = setField(text, 'status', status);
   text = setField(text, 'criteria_hash', run.criteria);
   if (sv === 'match') text = setField(text, 'spec_hash', specHash(repo, spec));
+  text = setField(text, 'check', id);
+  // The feature file goes last: a verdict exists only once it is in there.
+  saveChecked(repo, run.slug, id, fingerprint(repo, dir, tree));
+  write(path.join(dir, 'state.json'), JSON.stringify({ ...run, used: true }));
   write(featurePath(repo, run.slug), text);
-  write(path.join(dir, 'state.json'), JSON.stringify({ ...run, result: status }));
   console.log(`Recorded: ${status}`);
 }
 
 function result([id]) {
   const { run } = loadRun(id);
-  if (!run.result) die('No verdict was recorded for this run. Treat the feature as not verified.');
-  console.log(section(read(run.slug), 'Verification'));
+  const text = read(run.slug);
+  if (field(text, 'check') !== id) die('The feature file has no verdict from this run. Treat the feature as not verified.');
+  console.log(section(text, 'Verification'));
 }
 
 const commands = { start, verify, brief, record, result };
-(commands[command] ?? (() => die(`Commands: ${Object.keys(commands).join(', ')}`)))(args);
+try {
+  (commands[command] ?? (() => die(`Commands: ${Object.keys(commands).join(', ')}`)))(args);
+} catch (e) {
+  die(`feature.md could not finish "${command}": ${reason(e)}`);
+}
