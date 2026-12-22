@@ -48,7 +48,7 @@ Claude creates `docs/features/invite-links.md`, drafts the goal and criteria, an
 | `spec-drift` | The work meets its criteria, but the spec now says something else |
 | `spec-unreadable` | The work meets its criteria, but the spec could not be opened |
 
-If a criterion fails and the spec has drifted too, the result is `failing` and both are listed. If the code or criteria change in a later session turn, the result is withdrawn.
+If a criterion fails and the spec has drifted too, the result is `failing` and both are listed. If the code or criteria change after the check, the result is withdrawn at the end of the turn, or when a session next opens the feature. A result recorded on another machine or worktree is withdrawn only by changes made in a session here.
 
 ## Try it on a feature that drifted
 
@@ -75,9 +75,10 @@ That creates a small git repo. Its tests pass and its log says everything works,
 | The agent's list of changes is wrong | A hook writes the list from git snapshots. The agent only adds the reasons. |
 | The builder grades its own work | A separate agent verifies. Its brief has the goal, criteria and spec, not the log or decisions. |
 | "All tests pass" is taken as proof | The verifier must give evidence for each criterion, and unclear never counts as a pass. |
+| A criterion is skipped because of its formatting | `verify` refuses to start and names the lines it cannot read. |
 | Something is quietly fixed during the check | The verdict is refused if existing files or criteria changed. |
 | The spec moved | It is compared again at every check. A spec file in the repo is also compared at session start. |
-| The file grows until nobody reads it | Each session has one log entry, and only the newest three are loaded. |
+| The file grows until nobody reads it | A session has one log entry per feature, plus another if it leaves the feature and comes back. Only the newest three are loaded. |
 
 ## Limits
 
@@ -91,7 +92,7 @@ That creates a small git repo. Its tests pass and its log says everything works,
 ## What it writes
 
 - `docs/features/<name>.md`, which you commit.
-- `.git/feature-md/`, private snapshots for each worktree. They include untracked files that are not ignored, and stay on your machine. Most are deleted 14 days after last use. You can delete the folder at any time, but open sessions stop logging until you run `start` again.
+- `.git/feature-md/`, private snapshots for each worktree. They include untracked files that are not ignored, and stay on your machine. Session and run snapshots are deleted 14 days after last use; the last checked version of each feature is kept. You can delete the folder at any time, but open sessions stop logging until you run `start` again.
 
 In repos without `docs/features`, the hooks do nothing.
 

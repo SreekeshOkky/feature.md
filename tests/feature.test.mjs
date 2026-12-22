@@ -246,6 +246,113 @@ test('works before the first commit and in a linked worktree', () => {
   assert.doesNotMatch(r.get(FILE), /w\.js/);
 });
 
+test('verify refuses criteria it cannot read, and joins wrapped lines and details', () => {
+  const r = started();
+  const good = '- [ ] AC1: limit is 5\n';
+  const set = (s) => r.put(FILE, setSection(r.get(FILE), 'Acceptance criteria', s));
+  for (const bad of ['- [ ] **AC2**: x', '* [ ] AC2: x', '- [ ] AC2 : x', '- AC2: x', '- [] AC2: x', '1. AC2: x', 'AC2: x', '**AC2**: x', '- six is refused', '  * [ ] AC2: x', '\n### AC2: x', '\nAC2 refuses six']) {
+    set(good + bad);
+    const p = r.cli(['verify', 's1']);
+    assert.notEqual(p.status, 0, bad);
+    assert.ok(p.stderr.includes(bad.trim()), bad);
+  }
+  set(`_A hint._\n\n${good}  and six\n  is refused\n  - even twice\n\n  and later\n- [ ] AC2: other\n\nA closing remark.`);
+  assert.deepEqual(criteria(r.get(FILE)).map((c) => c.text), ['limit is 5 and six is refused - even twice and later', 'other']);
+  assert.equal(r.cli(['verify', 's1']).status, 0);
+});
+
+test('adding a criterion that cannot be read withdraws a pass', () => {
+  const r = started();
+  r.cli(['record', runId(r)], verdict());
+  r.put(FILE, r.get(FILE).replace(/(- \[x\] AC2: .*)/, '$1\n* [ ] AC3: new'));
+  r.hook('Stop');
+  assert.equal(field(r.get(FILE), 'status'), 'building');
+});
+
+test('a pass survives the turn it was built in and files the check left, but not a later edit in that turn', () => {
+  const r = started();
+  r.put('a.js', 'built\n');
+  let id = runId(r);
+  r.put('coverage/out.txt', 'x');
+  assert.equal(r.cli(['record', id], verdict()).status, 0);
+  assert.match(r.hook('Stop'), /fill in/);
+  assert.equal(field(r.get(FILE), 'status'), 'verified');
+  r.g('add', '-A'); r.g('commit', '-qm', 'work');
+  fs.rmSync(path.join(r.dir, 'coverage'), { recursive: true });
+  r.hook('Stop');
+  assert.equal(field(r.get(FILE), 'status'), 'verified');
+
+  id = runId(r);
+  assert.equal(r.cli(['record', id], verdict()).status, 0);
+  r.put('a.js', 'edited after the check\n');
+  r.hook('Stop');
+  assert.equal(field(r.get(FILE), 'status'), 'building');
+});
+
+test('edits between sessions withdraw a pass, at session start or on reopening', () => {
+  for (const reopen of [(r) => r.hook('SessionStart', 's2'), (r) => r.cli(['start', 's2', 'demo']).stdout]) {
+    const r = started();
+    r.cli(['record', runId(r)], verdict());
+    r.hook('Stop');
+    assert.doesNotMatch(reopen(r), /withdrawn/);
+    assert.equal(field(r.get(FILE), 'status'), 'verified');
+    r.put('a.js', 'changed in an editor\n');
+    assert.match(reopen(r), /withdrawn/);
+    assert.equal(field(r.get(FILE), 'status'), 'building');
+  }
+});
+
+test('a pass from another machine is kept until this session changes code', () => {
+  const r = started();
+  r.cli(['record', runId(r)], verdict());
+  fs.rmSync(path.join(r.dir, '.git/feature-md'), { recursive: true });
+  r.hook('SessionStart'); r.hook('Stop');
+  assert.equal(field(r.get(FILE), 'status'), 'verified');
+  r.put('a.js', 'changed\n'); r.hook('Stop');
+  assert.equal(field(r.get(FILE), 'status'), 'building');
+});
+
+test('switching features and back keeps every change in the right log', () => {
+  const r = started();
+  r.put('first.js', '1\n'); r.hook('Stop');
+  r.put('pending.js', '1\n');
+  assert.match(r.cli(['start', 's1', 'other']).stdout, /before the switch are logged in docs\/features\/demo\.md/);
+  r.put('elsewhere.js', '1\n'); r.hook('Stop');
+  r.cli(['start', 's1', 'demo']);
+  r.put('second.js', '1\n'); r.hook('Stop');
+  const [, one, two, ...more] = r.get(FILE).split(/^### /m);
+  assert.equal(more.length, 0);
+  assert.match(one, /first\.js[\s\S]*pending\.js/);
+  assert.match(two, /second\.js/);
+  assert.doesNotMatch(two, /first|pending|elsewhere/);
+  const other = section(r.get('docs/features/other.md'), 'Log');
+  assert.match(other, /elsewhere\.js/);
+  assert.doesNotMatch(other, /first|pending|second/);
+});
+
+test('when git cannot take a snapshot the user is told, and the record still loads', () => {
+  const r = started();
+  fs.mkdirSync(path.join(r.dir, 'vendor'));
+  execFileSync('git', ['init', '-q'], { cwd: path.join(r.dir, 'vendor') });
+  r.put('vendor/x', '1');
+  const raw = (event, session) => {
+    const p = spawnSync('node', [at('hooks/hook.mjs')], { cwd: r.dir, encoding: 'utf8', input: JSON.stringify({ hook_event_name: event, session_id: session, cwd: r.dir }) });
+    assert.equal(p.status, 0);
+    return JSON.parse(p.stdout);
+  };
+  const stop = raw('Stop', 's1');
+  assert.match(stop.systemMessage, /not logged[\s\S]*vendor/);
+  assert.equal(stop.hookSpecificOutput, undefined);
+  const begin = raw('SessionStart', 's2');
+  assert.match(begin.systemMessage, /may not be logged[\s\S]*vendor/);
+  assert.match(begin.hookSpecificOutput.additionalContext, /AC1: limit is 5/);
+  const p = r.cli(['start', 's3', 'fresh']);
+  assert.equal(p.status, 1);
+  assert.match(p.stderr, /could not finish "start"[\s\S]*vendor/);
+  assert.doesNotMatch(p.stderr, /at .*\.mjs/);
+  assert.ok(!fs.existsSync(path.join(r.dir, 'docs/features/fresh.md')));
+});
+
 test('the example is green, has a changed spec, and really is broken', async () => {
   const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'feature-md-ex-')), 'ex');
   execFileSync('node', [at('scripts/make-example.mjs'), dir]);

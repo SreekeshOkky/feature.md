@@ -17,6 +17,8 @@ export function git(cwd, args, env = {}) {
     stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 256 * 1024 * 1024,
   });
 }
+/** Why something failed, in git's own words when git was the cause. */
+export const reason = (e) => (String(e.stderr ?? '').trim() || e.message).slice(0, 500);
 const tryGit = (cwd, args) => { try { return git(cwd, args).trim(); } catch { return ''; } };
 
 /** Repo root and this worktree's private state folder (inside .git, so never committed). */
@@ -31,11 +33,11 @@ export const headOf = (root) => tryGit(root, ['rev-parse', '-q', '--verify', 'HE
 
 // --- git snapshots -------------------------------------------------------
 
-function objectEnv(repo, dir) {
+function objectEnv(repo, dir, alsoRead = []) {
   const main = path.resolve(repo.root, git(repo.root, ['rev-parse', '--git-path', 'objects']).trim());
   const objects = path.join(dir, 'objects');
   fs.mkdirSync(objects, { recursive: true });
-  return { GIT_OBJECT_DIRECTORY: objects, GIT_ALTERNATE_OBJECT_DIRECTORIES: main };
+  return { GIT_OBJECT_DIRECTORY: objects, GIT_ALTERNATE_OBJECT_DIRECTORIES: [main, ...alsoRead].join(path.delimiter) };
 }
 
 /** Tree hash of the working tree as it is now. Uses a scratch index and object
@@ -60,11 +62,12 @@ export function snapshot(repo, dir) {
   }
 }
 
-/** Files that differ between two snapshots, leaving out the feature files. */
-export function changed(repo, dir, from, to) {
+/** Files that differ between two snapshots, leaving out the feature files.
+ *  `alsoRead` lists other object stores the snapshots may live in. */
+export function changed(repo, dir, from, to, alsoRead = []) {
   if (from === to) return [];
   const args = ['diff', '--no-renames', '--no-ext-diff', '-z', from, to, '--', '.', `:(exclude)${FEATURES}`];
-  const env = objectEnv(repo, dir);
+  const env = objectEnv(repo, dir, alsoRead);
   const run = (flag) => git(repo.root, [args[0], flag, ...args.slice(1)], env).split('\0').filter(Boolean);
   const status = run('--name-status');
   const kinds = new Map();
@@ -90,13 +93,84 @@ export const loadSession = (repo, session) => readJson(path.join(sessionDir(repo
 export const saveSession = (repo, session, s) =>
   write(path.join(sessionDir(repo, session), 'state.json'), JSON.stringify(s, null, 2));
 
+/** Point the session at a feature. When it moves from another one, that one's pending
+ *  changes are logged first, and what was logged is returned. */
 export function bind(repo, session, slug) {
   const old = loadSession(repo, session);
-  if (old?.slug === slug) return old;
+  if (old?.slug === slug) return null;
   const tree = snapshot(repo, sessionDir(repo, session));
-  const s = { slug, base: tree, last: tree, asked: [] };
-  saveSession(repo, session, s);
-  return s;
+  const pending = old && journal(repo, session, old, tree);
+  saveSession(repo, session, { slug, entry: newEntryId(repo, session, slug), base: tree, last: tree, asked: [] });
+  return pending;
+}
+
+/** The session's ID, numbered if this feature already has an entry for it. A new baseline
+ *  must not reuse an old entry, because rewriting its file list would drop what it recorded. */
+function newEntryId(repo, session, slug) {
+  const file = featurePath(repo, slug);
+  const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  const id = short(session);
+  for (let n = 1; ; n++) {
+    const entry = n === 1 ? id : `${id}-${n}`;
+    if (!text.includes(`<!-- files:${entry} -->`)) return entry;
+  }
+}
+
+/** Log what changed since the last look, and withdraw a check it outdates.
+ *  Null when the feature file is not here, as on another branch. */
+export function journal(repo, session, s, tree) {
+  const file = featurePath(repo, s.slug);
+  if (!fs.existsSync(file)) return null;
+  const dir = sessionDir(repo, session);
+  const entry = s.entry ?? short(session);
+  const before = fs.readFileSync(file, 'utf8');
+  const moved = changed(repo, dir, s.last, tree).length > 0;
+  const files = moved ? changed(repo, dir, s.base, tree) : [];
+  let text = moved ? upsertEntry(before, entry, files) : before;
+  if (isOutdated(repo, dir, s.slug, text, tree, moved)) text = expire(text);
+  if (text !== before) write(file, text);
+  return { slug: s.slug, entry, files, fresh: files.filter((f) => !s.asked.includes(f.file)) };
+}
+
+// --- what was verified ---------------------------------------------------
+
+const checkedDir = (repo, slug) => path.join(repo.state, 'checked', slug);
+const isChecked = (text) => !['', 'building'].includes(field(text, 'status'));
+const verdictHash = (text) => sha(section(text, 'Verification'));
+
+/** Keep the snapshot a verdict was given on. `made` are files the check itself left behind. */
+export function saveChecked(repo, slug, runDir, tree, made, text) {
+  const dir = checkedDir(repo, slug);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.cpSync(path.join(runDir, 'objects'), path.join(dir, 'objects'), { recursive: true });
+  write(path.join(dir, 'state.json'), JSON.stringify({ tree, made, verdict: verdictHash(text) }));
+}
+
+/** Whether the code or criteria differ from what was checked. A verdict that was not recorded
+ *  in this worktree has no snapshot here, so then `moved` (did this session change code) decides. */
+function isOutdated(repo, dir, slug, text, tree, moved) {
+  if (!isChecked(text)) return false;
+  const hash = field(text, 'criteria_hash');
+  if (hash && hash !== criteriaHash(text)) return true;
+  const checked = readJson(path.join(checkedDir(repo, slug), 'state.json'));
+  if (checked?.verdict !== verdictHash(text)) return moved;
+  try {
+    return changed(repo, dir, checked.tree, tree, [path.join(checkedDir(repo, slug), 'objects')])
+      .some((f) => !(f.kind === 'D' && checked.made.includes(f.file))); // tidying up after the check is fine
+  } catch {
+    return true; // the snapshot can no longer be read, so the verdict cannot be vouched for
+  }
+}
+
+/** Withdraw a check that edits made outside a session have outdated. True if it did. */
+export function recheck(repo, session, slug) {
+  const file = featurePath(repo, slug);
+  const text = fs.readFileSync(file, 'utf8');
+  if (!isChecked(text)) return false;
+  const dir = sessionDir(repo, session);
+  if (!isOutdated(repo, dir, slug, text, snapshot(repo, dir), false)) return false;
+  write(file, expire(text));
+  return true;
 }
 
 export function prune(repo, days = 14) {
@@ -156,10 +230,43 @@ export function setSection(text, title, body) {
 }
 
 const CRITERION = /^- \[([ xX])\] (AC\d+): (.+)$/;
-export const criteria = (text) => section(text, 'Acceptance criteria').split(/\r?\n/)
-  .map((l) => l.trim().match(CRITERION)).filter(Boolean)
-  .map(([, tick, id, body]) => ({ id, text: body.trim(), done: tick !== ' ' }));
-export const criteriaHash = (text) => sha(JSON.stringify(criteria(text).map((c) => [c.id, c.text])));
+const LIST_ITEM = /^([-*+]|\d+[.)])\s/;
+const LOOSE_ID = /^[#*_\s]*AC\d+/; // an ID that is not in a "- [ ] AC1:" line
+const LOOSE_ID_LABEL = /^[*_]*AC\d+[*_\s]*[:.)]/;
+
+/** Criteria, with wrapped lines and nested details joined, and the lines that look like
+ *  criteria but cannot be read. Those must be reported: skipping one leaves it unchecked. */
+function parseCriteria(text) {
+  const list = [];
+  const unreadable = [];
+  let current = null;
+  let afterBlank = false;
+  for (const raw of section(text, 'Acceptance criteria').split(/\r?\n/)) {
+    const l = raw.trim();
+    if (!l) { afterBlank = true; continue; }
+    const indented = /^\s/.test(raw);
+    const m = l.match(CRITERION);
+    if (/^#/.test(l) || (afterBlank && !indented)) current = null;
+    afterBlank = false;
+    if (m) {
+      current = { id: m[2], text: m[3].trim(), done: m[1] !== ' ' };
+      list.push(current);
+    } else if (LIST_ITEM.test(l) && (!indented || !current || /^\S+\s+(\[.?\]|[*_]*AC\d)/.test(l))) {
+      unreadable.push(l);
+      current = null;
+    } else if ((current ? LOOSE_ID_LABEL : LOOSE_ID).test(l)) {
+      unreadable.push(l);
+      current = null;
+    } else if (current) current.text += ` ${l}`;
+  }
+  return { list, unreadable };
+}
+export const criteria = (text) => parseCriteria(text).list;
+export const unreadableCriteria = (text) => parseCriteria(text).unreadable;
+export const criteriaHash = (text) => {
+  const { list, unreadable } = parseCriteria(text);
+  return sha(JSON.stringify([...list.map((c) => [c.id, c.text]), ...unreadable]));
+};
 
 export function tick(text, passed) {
   const body = section(text, 'Acceptance criteria').split(/\r?\n/).map((l) =>
@@ -170,7 +277,7 @@ export function tick(text, passed) {
 const STALE = '_Out of date: the code or criteria changed after this check._';
 /** Withdraw a past check: untick everything and say so. */
 export function expire(text) {
-  if (['', 'building'].includes(field(text, 'status'))) return text;
+  if (!isChecked(text)) return text;
   const old = section(text, 'Verification');
   text = setSection(tick(text, new Set()), 'Verification', old.startsWith(STALE) ? old : `${STALE}\n\n${old}`);
   return setField(text, 'status', 'building');
@@ -254,9 +361,8 @@ function fileLines(files) {
   return lines.join('\n');
 }
 
-/** One entry per session. The file list is rewritten each time; the prose is left alone. */
-export function upsertEntry(text, session, files, now = new Date()) {
-  const id = short(session);
+/** Add or update one entry. The file list is rewritten each time; the prose is left alone. */
+export function upsertEntry(text, id, files, now = new Date()) {
   const open = `<!-- files:${id} -->`;
   const close = `<!-- /files:${id} -->`;
   const block = `${open}\n${fileLines(files)}\n${close}`;

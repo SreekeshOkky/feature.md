@@ -6,7 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   bind, changed, criteria, criteriaHash, featurePath, field, FEATURES, listFeatures, loadSession, localSpec,
-  openRepo, readJson, section, setField, setSection, snapshot, specHash, template, tick, validSlug, write,
+  openRepo, readJson, reason, recheck, saveChecked, section, setField, setSection, snapshot, specHash, template, tick,
+  unreadableCriteria, validSlug, write,
 } from './lib.mjs';
 
 const die = (msg) => { console.error(msg); process.exit(1); };
@@ -33,10 +34,12 @@ function start([session, slug, ...rest]) {
   const file = featurePath(repo, slug);
   const isNew = !fs.existsSync(file);
   const spec = rest.join(' ').replace(/[\r\n]+/g, ' ').trim();
+  if (!isNew && field(read(slug), 'feature') !== slug) die(`${FEATURES}/${slug}.md exists but is not a feature.md file. Pick another name.`);
+  const left = bind(repo, session, slug);
   if (isNew) write(file, template(repo, slug, spec));
-  else if (field(read(slug), 'feature') !== slug) die(`${FEATURES}/${slug}.md exists but is not a feature.md file. Pick another name.`);
-  bind(repo, session, slug);
   console.log(`${isNew ? 'Created' : 'Opened'} ${FEATURES}/${slug}.md. This session now logs to it.`);
+  if (recheck(repo, session, slug)) console.log('Its last check was withdrawn, because the code or criteria have changed since.');
+  if (left?.fresh.length) console.log(`Changes made before the switch are logged in ${FEATURES}/${left.slug}.md. Fill in "Why" and "Decisions" there, in the entry for session ${left.entry}.`);
 }
 
 function verify([session, slug]) {
@@ -45,6 +48,8 @@ function verify([session, slug]) {
   if (!validSlug(slug) || !fs.existsSync(featurePath(repo, slug))) die(`There is no ${FEATURES}/${slug}.md.`);
   const text = read(slug);
   const list = criteria(text);
+  const bad = unreadableCriteria(text);
+  if (bad.length) die(`These lines under Acceptance criteria cannot be read, so they would not be checked:\n${bad.map((l) => `  ${l}`).join('\n')}\nWrite each criterion as "- [ ] AC1: ...", and indent any details below it.`);
   if (!list.length) die('There are no acceptance criteria. Add lines like "- [ ] AC1: ..." first.');
   if (new Set(list.map((c) => c.id)).size !== list.length) die('Two criteria share an ID. Give each its own number.');
   const id = randomBytes(6).toString('hex');
@@ -114,7 +119,8 @@ function record([id]) {
   const input = parse(fs.readFileSync(0, 'utf8'));
   let text = read(run.slug);
   if (criteriaHash(text) !== run.criteria) die('The criteria changed during the check. Start a new verification.');
-  const edited = changed(repo, dir, run.tree, snapshot(repo, dir));
+  const tree = snapshot(repo, dir);
+  const edited = changed(repo, dir, run.tree, tree);
   const touched = edited.filter((f) => f.kind !== 'A').map((f) => f.file);
   if (touched.length) die(`These files changed during the check: ${touched.join(', ')}. Start a new verification.`);
 
@@ -152,6 +158,7 @@ function record([id]) {
   text = setField(text, 'criteria_hash', run.criteria);
   if (sv === 'match') text = setField(text, 'spec_hash', specHash(repo, spec));
   write(featurePath(repo, run.slug), text);
+  saveChecked(repo, run.slug, dir, tree, edited.map((f) => f.file), text);
   write(path.join(dir, 'state.json'), JSON.stringify({ ...run, result: status }));
   console.log(`Recorded: ${status}`);
 }
@@ -163,4 +170,8 @@ function result([id]) {
 }
 
 const commands = { start, verify, brief, record, result };
-(commands[command] ?? (() => die(`Commands: ${Object.keys(commands).join(', ')}`)))(args);
+try {
+  (commands[command] ?? (() => die(`Commands: ${Object.keys(commands).join(', ')}`)))(args);
+} catch (e) {
+  die(`feature.md could not finish "${command}": ${reason(e)}`);
+}
